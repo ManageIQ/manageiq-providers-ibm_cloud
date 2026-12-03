@@ -106,7 +106,7 @@ module ManageIQ::Providers::IbmCloud::PowerVirtualServers::ManagerMixin
                       :name                   => 'endpoints.default.valid',
                       :skipSubmit             => true,
                       :isRequired             => true,
-                      :validationDependencies => %w[type zone_id uid_ems],
+                      :validationDependencies => %w[type zone_id uid_ems endpoints.metrics.options.monitoring_instance_id],
                       :fields                 => [
                         {
                           :component  => "password-field",
@@ -182,7 +182,34 @@ module ManageIQ::Providers::IbmCloud::PowerVirtualServers::ManagerMixin
       auth_key   = ManageIQ::Password.try_decrypt(auth_key)
       auth_key ||= find(args["id"]).authentication_token('default')
 
-      !!raw_connect(auth_key, pcloud_guid)
+      token, power_iaas_service = raw_connect(auth_key, pcloud_guid)
+      monitoring_guid = args.dig("endpoints", "metrics", "options", "monitoring_instance_id")
+      validate_monitoring_region(token, power_iaas_service, monitoring_guid) if monitoring_guid.present?
+      true
+    end
+
+    # The IBM Cloud Monitoring instance must live in the same region as the PowerVS workspace.
+    def validate_monitoring_region(token, power_iaas_service, monitoring_guid)
+      require "ibm_cloud_resource_controller"
+      authenticator = IbmCloudResourceController::Authenticators::BearerTokenAuthenticator.new(:bearer_token => token.access_token)
+      resource_controller_api = IbmCloudResourceController::ResourceControllerV2.new(:authenticator => authenticator)
+
+      begin
+        monitoring_instance = resource_controller_api.get_resource_instance(:id => monitoring_guid).result
+      rescue IbmCloudResourceController::ApiException => err
+        _log.error("Monitoring instance lookup failed: #{err.code} #{err.error}")
+        raise MiqException::MiqInvalidCredentialsError, err.error
+      end
+
+      # PowerVS location e.g. 'lon04' -> 'lon' -> Monitoring region 'eu-gb'
+      pvs_location        = power_iaas_service["crn"].split(":")[5]
+      expected_region     = ManageIQ::Providers::IbmCloud::PowerVirtualServers::Regions.regions.dig(pvs_location.sub(/-*\d+$/, ''), :monitoring_endpoint)
+      monitoring_location = monitoring_instance["crn"].split(":")[5]
+
+      return if expected_region && expected_region == monitoring_location
+
+      _log.error("Monitoring instance region '#{monitoring_location}' does not match PowerVS location '#{pvs_location}'")
+      raise MiqException::MiqInvalidCredentialsError, _("The Monitoring instance must be in the same region as this PowerVS workspace and configured to receive IBM PowerVS metrics.")
     end
 
     def raw_connect(api_key, pcloud_guid)
