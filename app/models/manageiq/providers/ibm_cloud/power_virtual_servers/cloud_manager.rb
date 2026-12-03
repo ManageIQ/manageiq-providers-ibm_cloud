@@ -31,6 +31,7 @@ class ManageIQ::Providers::IbmCloud::PowerVirtualServers::CloudManager < ManageI
 
   has_many :snapshots, :through => :vms_and_templates
 
+  before_save :verify_monitoring_region, :if => :monitoring_region_check_required?
   before_create :ensure_managers
   before_update :ensure_managers_zone
 
@@ -45,6 +46,21 @@ class ManageIQ::Providers::IbmCloud::PowerVirtualServers::CloudManager < ManageI
 
   def metrics_endpoint
     endpoints.find_by(:role => "metrics")
+  end
+
+  # Add/Edit through the API do not call verify_credentials, so check the Monitoring region on save as well.
+  # Only when the GUID or workspace changed, so routine saves (e.g. refresh) do not call IBM Cloud.
+  def monitoring_region_check_required?
+    endpoint = endpoints.detect { |ep| ep.role == "metrics" }
+    return false if endpoint&.options&.dig("monitoring_instance_id").blank?
+
+    uid_ems_changed? || endpoint.new_record? || endpoint.changed?
+  end
+
+  def verify_monitoring_region
+    monitoring_guid = endpoints.detect { |ep| ep.role == "metrics" }.options["monitoring_instance_id"]
+    token, power_iaas_service = self.class.raw_connect(authentication_key("default"), uid_ems)
+    self.class.validate_monitoring_region(token, power_iaas_service, monitoring_guid)
   end
 
   def console_url
